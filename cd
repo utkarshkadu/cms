@@ -1,0 +1,143 @@
+name: ERS_CMS_CI_$(Build.BuildId)
+
+pool:
+  name: LNX-POOL-IND
+
+steps:
+  - checkout: self
+
+  - script: |
+      docker image prune -a -f
+      docker container prune -f
+    displayName: "Cleanup Docker Environment Before Build"
+
+  - task: Docker@2
+    inputs:
+      containerRegistry: "HarborRegistryConnection"
+      repository: "ers-cms/ers-cms-dev"
+      command: "build"
+      Dockerfile: "**/dockerfile"
+      arguments: "--build-arg NODE_ENV=dev --build-arg AZURE_BLOB_BASE_URL=$(AZURE_BLOB_BASE_URL_DEV) --build-arg REDIS_URL=$(REDIS_URL_NON_PROD) --build-arg REVALIDATE_SECRET=$(REVALIDATE_SECRET_NON_PROD) --build-arg PLATFORM_DOMAIN=$(PLATFORM_DOMAIN_DEV)"
+    displayName: "Build Docker Image"
+
+  - script: |
+      docker tag ers-cms-dev/ers-cms-dev:$(Build.BuildId) registry.rectitudecs.com/ers/ers-cms-dev:$(Build.BuildId)
+      docker push registry.rectitudecs.com/ers-cms/ers-cms-dev:$(Build.BuildId)
+    displayName: "Tag and Push Docker Image"
+
+  # - task: Docker@2
+  #   inputs:
+  #     containerRegistry: "HarborRegistryConnection"
+  #     repository: "ers-cms/ers-cms-qa"
+  #     command: "build"
+  #     Dockerfile: "**/dockerfile"
+  #     arguments: "--build-arg NODE_ENV=qa --build-arg AZURE_BLOB_BASE_URL=$(AZURE_BLOB_BASE_URL_QA) --build-arg REDIS_URL=$(REDIS_URL_NON_PROD) --build-arg REVALIDATE_SECRET=$(REVALIDATE_SECRET_NON_PROD) --build-arg PLATFORM_DOMAIN=$(PLATFORM_DOMAIN_QA)"
+  #   displayName: "Build Docker Image"
+
+  # - script: |
+  #     docker tag ers-cms-qa/ers-cms-qa:$(Build.BuildId) registry.rectitudecs.com/ers/ers-cms-qa:$(Build.BuildId)
+  #     docker push registry.rectitudecs.com/ers-cms/ers-cms-qa:$(Build.BuildId)
+  #   displayName: "Tag and Push Docker Image"
+
+  # - task: Docker@2
+  #   inputs:
+  #     containerRegistry: "HarborRegistryConnection"
+  #     repository: "ers-cms/ers-cms-stg"
+  #     command: "build"
+  #     Dockerfile: "**/dockerfile"
+  #     arguments: "--build-arg NODE_ENV=stg --build-arg AZURE_BLOB_BASE_URL=$(AZURE_BLOB_BASE_URL_STG) --build-arg REDIS_URL=$(REDIS_URL_NON_PROD) --build-arg REVALIDATE_SECRET=$(REVALIDATE_SECRET_NON_PROD) --build-arg PLATFORM_DOMAIN=$(PLATFORM_DOMAIN_STG)"
+  #   displayName: "Build Docker Image"
+
+  # - script: |
+  #     docker tag ers-cms-stg/ers-cms-stg:$(Build.BuildId) registry.rectitudecs.com/ers/ers-cms-stg:$(Build.BuildId)
+  #     docker push registry.rectitudecs.com/ers-cms/ers-cms-stg:$(Build.BuildId)
+  #   displayName: "Tag and Push Docker Image"
+
+  # - task: Docker@2
+  #   inputs:
+  #     containerRegistry: "HarborRegistryConnection"
+  #     repository: "ers-cms/ers-cms"
+  #     command: "build"
+  #     Dockerfile: "**/dockerfile"
+  #     arguments: "--build-arg NODE_ENV=production --build-arg AZURE_BLOB_BASE_URL=$(AZURE_BLOB_BASE_URL) --build-arg REDIS_URL=$(REDIS_URL) --build-arg REVALIDATE_SECRET=$(REVALIDATE_SECRET) --build-arg PLATFORM_DOMAIN=$(PLATFORM_DOMAIN)"
+  #   displayName: "Build Docker Image"
+
+  # - script: |
+  #     docker tag ers-cms/ers-cms:$(Build.BuildId) registry.rectitudecs.com/ers/ers-cms:$(Build.BuildId)
+  #     docker push registry.rectitudecs.com/ers-cms/ers-cms:$(Build.BuildId)
+  #   displayName: "Tag and Push Docker Image"
+
+  - task: KubectlInstaller@0
+    inputs:
+      kubectlVersion: "latest"
+    displayName: "Install Kubectl Installer"
+
+  - script: |
+      # Check if Helm is installed
+      if ! command -v helm &> /dev/null; then
+      echo "Helm not found. Installing..."
+      curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+      else
+      echo "Helm is already installed."
+      fi
+    displayName: "Install Helm if missing"
+
+  - script: helm version --short
+    displayName: "Check Helm version"
+
+  - script: |
+      sudo chmod +x /usr/local/bin/yq
+      echo "yq installed: $(yq --version)"
+
+      echo "Updating Helm values files dynamically..."
+
+      # Define the list of values files
+      VALUES_DIR="$(Build.SourcesDirectory)/$(helmChartPath)"
+      VALUES_FILES=("values.yaml" "values.production.yaml" "values.dev.yaml" "values.qa.yaml" "values.stg.yaml" "values.staging.yaml")
+
+      for FILE in "${VALUES_FILES[@]}"; do
+        FILE_PATH="${VALUES_DIR}/${FILE}"
+
+        # Skip if the file doesn't exist
+        if [ ! -f "$FILE_PATH" ]; then
+          echo "⚠️ Skipping $FILE (not found)"
+          continue
+        fi
+
+        echo "🔧 Updating $FILE..."
+
+        # Set image tag for all environments
+        yq -i ".app.image.tag = $(Build.BuildId)" "$FILE_PATH"
+
+        # Check if this is a production file
+        if [[ "$FILE" == "values.yaml" || "$FILE" == "values.production.yaml" ]]; then
+          echo "→ Detected PRODUCTION environment"
+          yq -i ".env.REVALIDATE_SECRET = \"$(REVALIDATE_SECRET)\"" "$FILE_PATH"
+          yq -i ".env.REDIS_URL = \"$(REDIS_URL)\"" "$FILE_PATH"
+        else
+          echo "→ Detected NON-PRODUCTION environment"
+          yq -i ".env.REVALIDATE_SECRET = \"$(REVALIDATE_SECRET_NON_PROD)\"" "$FILE_PATH"
+          yq -i ".env.REDIS_URL = \"$(REDIS_URL_NON_PROD)\"" "$FILE_PATH"
+        fi
+      done
+
+      echo "✅ All Helm values files updated successfully."
+    displayName: "Dynamically update Helm chart values (auto prod/non-prod)"
+
+  #   # ⚓ Step 5: Inject Image Tag and Package Helm Chart
+  - script: |
+      echo "Linting Helm chart from: $(Build.SourcesDirectory)/$(helmChartPath)"
+      echo "$(agent.builddirectory)"
+      helm lint $(helmChartPath)
+      helm package $(Build.SourcesDirectory)/$(helmChartPath) --version 1.0.0-alpha.$(Build.BuildId) -d $(Build.ArtifactStagingDirectory)/helm
+
+      echo "✅ Chart packaged with image.tag=$(Build.BuildId)"
+    displayName: "Package Helm Chart"
+
+    # 📤 Step 6: Publish both build and helm artifacts
+  - task: PublishBuildArtifacts@1
+    inputs:
+      PathtoPublish: "$(Build.ArtifactStagingDirectory)"
+      ArtifactName: "$(artifactName)"
+      publishLocation: "Container"
+    displayName: "Publish build artifacts"
